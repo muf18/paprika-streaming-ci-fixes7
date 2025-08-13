@@ -1,0 +1,96 @@
+name: paprika-ci
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+  ANDROID_SIGN: ${{ vars.ANDROID_SIGN || 'false' }}
+  IOS_SIGN: ${{ vars.IOS_SIGN || 'false' }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  rust-server:
+    name: Server (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-13, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "28.x"
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build & Test workspace
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --workspace --all-features
+      - name: Build server (release)
+        run: cargo build -p stream-server --release
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ runner.os }}
+          path: |
+            target/release/stream-server*
+            target/release/stream-server.exe
+          if-no-files-found: ignore
+
+  flutter-windows:
+    name: Flutter Desktop (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ github.token }}
+          fetch-depth: 0
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Setup protoc
+        uses: arduino/setup-protoc@v2
+        with:
+          version: "28.x"
+      - name: Generate Dart protobufs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.pub-cache/bin:$PATH"
+          dart pub global activate protoc_plugin
+          if [ -f proto/proto/stream.proto ]; then
+            SRC_DIR="proto/proto"
+            SRC_FILE="stream.proto"
+          elif [ -f proto/stream.proto ]; then
+            SRC_DIR="proto"
+            SRC_FILE="stream.proto"
+          else
+            echo "ERROR: stream.proto not found in proto/ or proto/proto/" >&2
+            find proto -maxdepth 2 -type f -name "*.proto" -print || true
+            exit 1
+          fi
+          mkdir -p paprika_client/lib
+          protoc --proto_path="${SRC_DIR}" --dart_out=paprika_client/lib "${SRC_FILE}"
+          mkdir -p paprika_client/lib/proto
+          if [ -f paprika_client/lib/stream.pb.dart ]; then
+            mv -f paprika_client/lib/stream.pb.dart paprika_client/lib/proto/stream.pb.dart
+          elif [ -f paprika_client/lib/${SRC_FILE%.proto}.pb.dart ]; then
+            mv -f "paprika_client/lib/${SRC_FILE%.proto}.pb.dart" paprika_client/lib/proto/stream.pb.dart
+          fi
+          test -f paprika_client/lib/proto/stream.pb.dart || { echo "ERROR: stream.pb.dart not generated"; ls -la paprika_client/lib; exit 1; }
